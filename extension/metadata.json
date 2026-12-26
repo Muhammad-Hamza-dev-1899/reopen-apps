@@ -1,0 +1,6 @@
+{
+  "uuid": "reopen-apps@local",
+  "name": "Reopen Apps",
+  "description": "Opens the apps you had open again after a restart, in the same places.",
+  "shell-version": ["50"]
+}
