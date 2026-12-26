@@ -3,8 +3,8 @@ it, starts it again and looks where the windows are. Your own session is not tou
 
     /usr/bin/python3 tests/desktop_test.py [--pictures FOLDER] [part...]
 
-The parts (places, ending, stopping, asking, late, memory,
-documents) run at the same time.
+The parts (places, ending, stopping, asking, late, memory, documents,
+stuck, failing) run at the same time.
 """
 
 import argparse
@@ -25,6 +25,12 @@ import sys, os, gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gtk, GLib, Gio
 app_id, kind = sys.argv[1:3]
+if kind.startswith("not"):  # Gives up without a window, the times that are in its kind.
+    count = os.path.dirname(__file__) + "/" + app_id
+    open(count, "a").write("x")
+    if str(os.path.getsize(count)) in kind: sys.exit()
+if kind == "asks" and os.path.exists(os.path.dirname(__file__) + "/stuck"):  # Hangs without the portal.
+    import time; time.sleep(60)
 def window(app, title):
     w = Gtk.ApplicationWindow(application=app, title=title, default_width=420, default_height=300)
     w.set_child(Gtk.Label(label=title)); w.present()
@@ -45,8 +51,41 @@ app = Gtk.Application(application_id=app_id, flags=Gio.ApplicationFlags.HANDLES_
 app.connect("activate", start); app.connect("open", files)
 app.run(sys.argv[:1] + sys.argv[3:])
 '''
+# Stands in for systemd. Restarting the portal takes a second, and then it works again.
+SYSTEMD = '''
+import os, sys, gi
+from gi.repository import Gio, GLib
+folder, state = sys.argv[1:]
+units = {"graphical-session.target": ["active", 200], "xdg-desktop-portal.service": [state, 100 if state == "activating" else 300],
+         "xdg-desktop-portal-gnome.service": ["inactive", 0]}
+xml = """<node><interface name="org.freedesktop.systemd1.Manager">
+<method name="LoadUnit"><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
+<method name="StartUnit"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
+<method name="RestartUnit"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
+</interface><interface name="org.freedesktop.DBus.Properties">
+<method name="Get"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method></interface></node>"""
+manager, properties = Gio.DBusNodeInfo.new_for_xml(xml).interfaces
+def works():
+    units["xdg-desktop-portal.service"] = ["active", 300]
+    if os.path.exists(folder + "/stuck"): os.remove(folder + "/stuck")
+def called(_bus, _from, path, _interface, method, values, call):
+    if method == "Get":
+        now, since = list(units.values())[int(path[-1])]
+        value = GLib.Variant("s", now) if values[1] == "ActiveState" else GLib.Variant("t", since)
+        return call.return_value(GLib.Variant("(v)", (value,)))
+    if method != "LoadUnit":
+        open(folder + "/systemd-calls", "a").write(f"{method} {values[0]}\\n")
+        if method == "RestartUnit": GLib.timeout_add(1000, works)
+    call.return_value(GLib.Variant("(o)", (f"/unit/{list(units).index(values[0])}",)))
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+bus.register_object("/org/freedesktop/systemd1", manager, called)
+for i in range(3): bus.register_object(f"/unit/{i}", properties, called)
+Gio.bus_own_name_on_connection(bus, "org.freedesktop.systemd1", 0, lambda *_: print("ready", flush=True), None)
+GLib.MainLoop().run()
+'''
 APPS = {  # name: (kind, more lines for the desktop entry)
     "Editor": ("plain", ""), "Chat": ("plain", ""), "Music": ("plain", ""), "Browser": ("plain", ""),
+    "Slow": ("asks", ""), "Shy": ("not2", ""), "Broken": ("not23", ""),
     "Notes": ("notes", ""), "Stubborn": ("stubborn", ""), "Viewer": ("viewer", "MimeType=application/pdf;\n"),
 }
 
@@ -82,8 +121,8 @@ class Desktop:
             subprocess.run(["gsettings", "set", schema, name, value], env=self.env, check=True)
         self.state = folder / "state/reopen-apps/windows.json"
 
-    def start(self, extension=True):
-        """Logs in."""
+    def start(self, extension=True, portal=None):
+        """Logs in. With "portal", there is a systemd that says it is in this state."""
         self.starts += 1
         # Buses of its own, so that the test desktop cannot reach the login manager or
         # anything else in the real session. They get the test's folders too: services
@@ -95,6 +134,11 @@ class Desktop:
                 env=self.env, stdout=subprocess.PIPE, stderr=self.log, text=True)
             self.env[f"DBUS_{kind}_BUS_ADDRESS"] = bus.stdout.readline().strip()
             self.buses.append(bus)
+        if portal:
+            systemd = subprocess.Popen([sys.executable, "-c", SYSTEMD, str(self.dir), portal], env=self.env,
+                                       stdout=subprocess.PIPE, stderr=self.log, text=True)
+            systemd.stdout.readline()
+            self.buses.insert(0, systemd)
         self.shell = subprocess.Popen(
             ["gnome-shell", "--headless", "--unsafe-mode", "--no-x11", f"--wayland-display=reopen-{self.starts}",
              "--virtual-monitor", "1600x900"], env=self.env, stdout=self.log, stderr=self.log)
@@ -366,7 +410,45 @@ def documents(d):
     check("documents are open again, in the same places", d.windows(), before)
 
 
-PARTS = {"places": places, "ending": ending, "stopping": stopping, "asking": asking, "late": late, "memory": memory, "documents": documents}
+def stuck(d):
+    calls = d.dir / "systemd-calls"
+    d.start()
+    d.open("Editor")
+    d.open("Slow")
+    d.confirm()
+    d.stop()
+    kept = d.state.read_text()
+    d.start(portal="active")
+    check("a portal that works is left alone", [d.finished() and sorted(d.windows()), calls.exists()], [["Editor", "Slow"], False])
+    d.stop()
+
+    d.state.write_text(kept)
+    (d.dir / "stuck").write_text("")
+    d.start(portal="activating")
+    check("a portal that hangs since the logout does not stop the apps",
+          d.soon(lambda: sorted(d.windows()) == ["Editor", "Slow"], 10), True)
+    check("because it is started again", calls.read_text().splitlines(),
+          ["StartUnit xdg-desktop-portal-gnome.service", "RestartUnit xdg-desktop-portal.service"])
+    check("finishes", d.finished())
+    check("and there is nothing to complain about", d.notices(), [])
+
+
+def failing(d):
+    d.start()
+    for name in ("Editor", "Shy", "Broken"):
+        d.open(name)
+    d.confirm()
+    d.stop()
+    d.start()
+    d.wait(lambda: d.js("!!W('Editor')"), 15, "the first app")
+    d.js("(W('Editor').delete(0), true)")
+    check("finishes", d.finished())
+    check("tries again if an app gave up, but not if you closed it", sorted(d.windows()), ["Shy"])
+    check("tells which app did not open", d.notices(), [["Not all apps were opened", "No window came from: Broken."]])
+
+
+PARTS = {"places": places, "ending": ending, "stopping": stopping, "asking": asking, "late": late, "memory": memory,
+         "documents": documents, "stuck": stuck, "failing": failing}
 
 
 def run(part, pictures):
@@ -376,6 +458,7 @@ def run(part, pictures):
             PARTS[part](desktop)
             errors = [line for line in (desktop.dir / "shell.log").read_text().splitlines()
                       if "reopen-apps" in line or "Reopen Apps" in line or "JS ERROR" in line or "g_file" in line]
+            errors = [line for line in errors if "the desktop portal was stuck" not in line]
             check("no errors in the log", errors, [])
         finally:
             if desktop.shell:

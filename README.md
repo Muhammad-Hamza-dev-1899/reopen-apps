@@ -30,6 +30,13 @@ Apps you closed yourself stay closed.
 
 It also works if the laptop just went off, because the list is saved every five seconds.
 
+An app that shows no window gets a second try. If that does not help either, a message
+tells you which app is missing.
+
+Sometimes a program that restarts itself during a logout leaves the desktop portal hanging,
+a service that nearly every app needs. Apps then take up to two minutes to open after the
+next login. This extension notices that and starts the portal again first.
+
 ## What comes back
 
 | | |

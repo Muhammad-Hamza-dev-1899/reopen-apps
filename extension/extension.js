@@ -9,10 +9,13 @@ import * as MessageTray from 'resource:///org/gnome/shell/ui/messageTray.js';
 import {trySpawn} from 'resource:///org/gnome/shell/misc/util.js';
 
 import {autostarted, browserCommand, command, fit, order, pair, programOf} from './logic.js';
+import {freePortal} from './portal.js';
 import {Recorder, appOf, isWanted} from './recorder.js';
 
 // How long to wait for the window of one app before going on with the next.
-const APP_SECONDS = 10;
+const APP_SECONDS = 5;
+// How long an app that starts by itself gets to do so.
+const SELF_SECONDS = 10;
 // Windows that come later than that are still put in their place.
 const LATE_SECONDS = 15;
 // Some apps move or resize their own window right after it opened.
@@ -36,17 +39,23 @@ function secondsSinceStart() {
 
 // Opens the saved apps one after another and puts their windows where they were.
 class Reopening {
-    constructor(session, icon) {
+    constructor(session, icon, portal) {
         this._session = session;
         this._icon = icon;
+        this._portal = portal;
         this._meminfo = '/proc/meminfo';
         this._open = new Set();
         this._placed = new Map();
+        this._came = new Set();
         this._startedAt = GLib.get_monotonic_time();
         this._saved = Map.groupBy(session.windows, w => w.app);
     }
 
     async run() {
+        // Apps that are opened before the portal works would hang.
+        await this._portal;
+        if (this.stopped)
+            return;
         const system = Shell.AppSystem.get_default();
         const apps = new Map([...this._saved.keys()].map(id => [id, system.lookup_app(id)]).filter(([, app]) => app));
         if (apps.size === 0)
@@ -79,6 +88,17 @@ class Reopening {
         }
         for (let i = 0; i < LATE_SECONDS && !this.stopped && !this._allPlaced(apps); i++)
             await wait(1000);
+        // An app can give up while the laptop is still busy with the login. Not the ones that
+        // did open: those were closed by the user since.
+        const missing = () => ids.filter(id => apps.has(id) && !this._came.has(id));
+        for (const id of missing()) {
+            if (!this.stopped)
+                await this._start(apps.get(id), this._saved.get(id), false);
+        }
+        if (!this.stopped && missing().length > 0) {
+            this._notify('Not all apps were opened',
+                `No window came from: ${missing().map(id => apps.get(id).get_name()).join(', ')}.`);
+        }
         if (!this.stopped)
             await wait(CHECK_AGAIN.at(-1));
         if (!this.stopped)
@@ -111,7 +131,7 @@ class Reopening {
         while (manager.n_workspaces < needed)
             manager.append_new_workspace(false, global.get_current_time());
         this._workspaces = Array.from({length: needed}, (_, i) => manager.get_workspace_by_index(i));
-        const longest = (this._saved.size * APP_SECONDS + LATE_SECONDS + 10) * 1000;
+        const longest = (this._saved.size * (SELF_SECONDS + APP_SECONDS) + LATE_SECONDS + 10) * 1000;
         this._workspaces.forEach(w => Main.wm.keepWorkspaceAlive(w, longest));
         this._workspaces[this._session.active]?.activate(global.get_current_time());
         Main.overview.hide();
@@ -134,7 +154,7 @@ class Reopening {
     async _start(app, saved, startsItself) {
         // Give it the time to appear by itself. Starting it a second time shows its window.
         if (startsItself)
-            await this._appeared(app, 1);
+            await this._appeared(app, 1, SELF_SECONDS);
         if (app.get_n_windows() > 0 || this.stopped)
             return;
         const info = app.get_app_info();
@@ -160,8 +180,8 @@ class Reopening {
         }
     }
 
-    async _appeared(app, count) {
-        for (let i = 0; i < APP_SECONDS * 5 && !this.stopped; i++) {
+    async _appeared(app, count, seconds = APP_SECONDS) {
+        for (let i = 0; i < seconds * 5 && !this.stopped; i++) {
             if (app.get_windows().filter(isWanted).length >= count)
                 return;
             await wait(200);
@@ -207,6 +227,7 @@ class Reopening {
         const saved = this._saved.get(appOf(window)?.get_id());
         if (!saved || !isWanted(window) || this.stopped)
             return null;
+        this._came.add(saved[0].app);
         const windows = global.get_window_actors().map(a => a.meta_window)
             .filter(w => isWanted(w) && appOf(w) === appOf(window));
         if (!windows.includes(window))
@@ -284,8 +305,11 @@ export default class ReopenAppsExtension extends Extension {
             this._finished();
         };
 
-        const session = firstTime && secondsSinceStart() < LOGIN_SECONDS ? this._load() : null;
+        const login = firstTime && secondsSinceStart() < LOGIN_SECONDS;
         firstTime = false;
+        const session = login ? this._load() : null;
+        // Also if there is nothing to open, because what the user opens would hang too.
+        this._portal = login ? freePortal() : null;
         this._recorder.paused = session?.windows?.length > 0;
         this._recorder.start();
         // On a busy login, the desktop can be ready before the extensions are loaded.
@@ -334,7 +358,7 @@ export default class ReopenAppsExtension extends Extension {
     }
 
     async _reopen(session) {
-        this._reopening = new Reopening(session, this._icon);
+        this._reopening = new Reopening(session, this._icon, this._portal);
         try {
             this._unfinished.replace_contents('opening', null, false, Gio.FileCreateFlags.NONE, null);
             await this._reopening.run();
